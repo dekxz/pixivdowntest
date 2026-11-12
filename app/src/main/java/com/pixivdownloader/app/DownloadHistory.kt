@@ -144,15 +144,34 @@ class DownloadHistory(private val context: Context) {
         return allLogs().any { uri -> readText(uri).lines().any { it.trim() == entry } }
     }
 
+    /**
+     * Adds "<url>|<identifier>" to the history log. Returns true when the entry is in the log afterwards
+     * (including when it was already there) and false when it could not be written, so the caller can tell
+     * the user instead of failing silently. Never throws.
+     */
     @Synchronized
-    fun append(url: String, identifier: String) {
+    fun append(url: String, identifier: String): Boolean {
         val entry = "$url|$identifier"
-
-        val pickedFile = picked()
-        if (pickedFile != null) {
-            appendToPicked(pickedFile, entry)
-            return
+        return try {
+            appendInternal(entry)
+        } catch (_: Exception) {
+            false
         }
+    }
+
+    /** Appends [addition] to the file without touching what is already in it; falls back to rewriting [fullText]. */
+    private fun appendBytes(uri: Uri, addition: String, fullText: String): Boolean {
+        try {
+            // append mode leaves everything already in the file untouched
+            if (resolver.openOutputStream(uri, "wa")?.use { it.write(addition.toByteArray(Charsets.UTF_8)) } != null) return true
+        } catch (_: Exception) {}
+        // Provider without append support: rewrite the whole file (we already hold its full text).
+        return write(uri, fullText)
+    }
+
+    private fun appendInternal(entry: String): Boolean {
+        val pickedFile = picked()
+        if (pickedFile != null) return appendToPicked(pickedFile, entry)
 
         val logs = defaultLogs()
         val primary = logs.firstOrNull()
@@ -164,27 +183,37 @@ class DownloadHistory(private val context: Context) {
                 put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
                 put(MediaStore.Downloads.RELATIVE_PATH, folderPath)
             }
-            val created = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+            val created = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
             prefs.edit().putLong(PREF_ID, ContentUris.parseId(created)).apply()
-            write(created, "$entry\n")
-            return
+            return write(created, "$entry\n")
         }
 
         prefs.edit().putLong(PREF_ID, ContentUris.parseId(primary)).apply()
 
-        // Existing log: keep every old line, merge any stray copies, add the new entry.
+        // If any existing log can't be read, stop: rewriting from a partial read would wipe the old history.
+        val texts = logs.map { readTextOrNull(it) ?: return false }
+        val primaryText = texts.first()
+        val extras = logs.drop(1)
+
+        if (extras.isEmpty()) {
+            if (primaryText.lines().any { it.trim() == entry }) return true
+            val sep = if (primaryText.isNotEmpty() && !primaryText.endsWith("\n")) "\n" else ""
+            return appendBytes(primary, sep + entry + "\n", primaryText + sep + entry + "\n")
+        }
+
+        // Stray copies exist: merge them into the primary log, add the new entry, then delete the copies.
         val lines = LinkedHashSet<String>()
-        for (log in logs) {
-            readText(log).lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { lines += it }
+        for (text in texts) {
+            text.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { lines += it }
         }
         lines += entry
 
-        // Never create a new file here: if rewriting fails the entry is skipped rather than duplicated.
-        if (write(primary, lines.joinToString("\n") + "\n")) {
-            for (extra in logs.drop(1)) {
-                try { resolver.delete(extra, null, null) } catch (_: Exception) {}
-            }
+        // Never create a new file here: if rewriting fails the copies are kept and nothing is duplicated.
+        if (!write(primary, lines.joinToString("\n") + "\n")) return false
+        for (extra in extras) {
+            try { resolver.delete(extra, null, null) } catch (_: Exception) {}
         }
+        return true
     }
 
     // ---------------------------------------------------------------------------------------
@@ -211,18 +240,11 @@ class DownloadHistory(private val context: Context) {
             ?: "History file: ${NAME} (default, Downloads/${MediaExporter.FOLDER})"
 
     /** Appends one line to a picked file. Existing content is never rewritten unless appending is unsupported. */
-    private fun appendToPicked(pickedFile: Uri, entry: String) {
-        val text = readTextOrNull(pickedFile) ?: return // can't read it -> don't risk damaging it
-        if (text.lines().any { it.trim() == entry }) return
-        val bytes = ((if (text.isNotEmpty() && !text.endsWith("\n")) "\n" else "") + entry + "\n")
-            .toByteArray(Charsets.UTF_8)
-        try {
-            // append mode leaves everything already in the file untouched
-            if (resolver.openOutputStream(pickedFile, "wa")?.use { it.write(bytes) } != null) return
-        } catch (_: Exception) {}
-        // Provider without append support: rewrite the whole file (we already hold its full text).
-        val full = text + (if (text.isNotEmpty() && !text.endsWith("\n")) "\n" else "") + entry + "\n"
-        write(pickedFile, full)
+    private fun appendToPicked(pickedFile: Uri, entry: String): Boolean {
+        val text = readTextOrNull(pickedFile) ?: return false // can't read it -> don't risk damaging it
+        if (text.lines().any { it.trim() == entry }) return true
+        val sep = if (text.isNotEmpty() && !text.endsWith("\n")) "\n" else ""
+        return appendBytes(pickedFile, sep + entry + "\n", text + sep + entry + "\n")
     }
 
     /**

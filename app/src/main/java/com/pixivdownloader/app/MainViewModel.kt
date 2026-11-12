@@ -190,7 +190,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
             val key = "https://www.pixiv.net/artworks/$id"
             val ident = identifier(isUgoira, opts, fps)
-            if (history.contains(key, ident)) {
+            if (withContext(Dispatchers.IO) { history.contains(key, ident) }) {
                 setProgress(0, 0, "Already downloaded")
                 show("Already Downloaded", "This artwork has already been downloaded with the selected format ($ident).")
                 return
@@ -200,9 +200,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val count = if (isUgoira) downloadUgoira(client, illust, fps, folder, work)
             else downloadImages(client, illust, opts, folder, work)
 
-            history.append(key, ident)
+            // File I/O belongs off the main thread; append() never throws, it reports success as a Boolean.
+            val logged = withContext(Dispatchers.IO) { history.append(key, ident) }
+            if (logged) {
+                log("\n--- Logged to history: $key|$ident ---")
+            } else {
+                log("\n--- WARNING: could not write to the history file (${history.label()}). ---")
+            }
             setProgress(1, 1, "Download completed!")
-            show("Success", "Download completed!\n$count file(s) saved to Downloads/${MediaExporter.FOLDER}.")
+            show(
+                "Success",
+                "Download completed!\n$count file(s) saved to Downloads/${MediaExporter.FOLDER}." +
+                    if (logged) "" else "\n\nNote: this download could not be added to the history file."
+            )
         } catch (e: CancellationException) {
             onCancelled()
             throw e
@@ -261,6 +271,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             processed.delete()
         }
         if (saved == 0) error("None of the images could be saved.")
+        if (saved < urls.size) {
+            error(
+                "${urls.size - saved} of ${urls.size} images could not be saved. " +
+                    "This artwork was NOT added to the history, so you can retry it."
+            )
+        }
         saved
     }
 
